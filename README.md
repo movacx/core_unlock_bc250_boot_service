@@ -79,7 +79,30 @@ El servicio ejecuta `apply --boot`: solo en ese modo desatendido rige el tope de
 | `0x77` | <16 | Escribe `0xFF` y reinicia (1 intento) |
 | `0xFF` | <16 | Reinicio pendiente → reinicia una vez |
 | cualquiera | — | Tras 2 intentos sin éxito → **se rinde y se desactiva** |
-| otra (ej. `0xB7`) | — | **Rechaza** por defecto (posible harvest de fábrica); `--force-mask` para forzar |
+| la de `--accept-mask` (ej. `0xB7`) | <16 | Escribe `0xFF` y reinicia, igual que con `0x77` |
+| otra (ej. `0xB7` sin la opción) | — | **Rechaza** (posible harvest de fábrica de núcleos defectuosos) |
+
+### Placas con otra máscara de 6 núcleos (`--accept-mask`)
+
+Algunas placas salen de fábrica con otra combinación de 6 núcleos: siguen con 3
+núcleos activos en cada CCX, pero apagan otros dos. `0xB7` apaga los núcleos 3
+y 6; `0x7E` apaga el 0 y el 7. Un dueño con `0xB7` reportó que, tras la misma
+escritura `0x98`, su placa quedó estable con 8 núcleos. Es **un solo reporte**:
+no está verificado en más placas.
+
+```bash
+# Instala el servicio aceptando solo esa máscara exacta
+sudo ./bc250-core-unlock install --accept-mask 0xB7
+```
+
+- Solo admite máscaras de 6 núcleos con 3 por CCX distintas de `0x77`; rechaza
+  `0x3F`, `0xFF`, etc.
+- Al instalar lee la máscara real (una lectura bajo candado) y se niega si la
+  placa no tiene esa máscara, `0x77` ni `0xFF`.
+- En cada arranque solo escribe `0xFF` si la máscara leída es exactamente la
+  aceptada (o `0x77`); con cualquier otra se niega y se desactiva.
+- `--force-mask` (cualquier máscara) sigue existiendo por compatibilidad, pero
+  es la opción burda; no se pueden usar las dos a la vez.
 
 Se cuenta *present* (`/sys/devices/system/cpu/present`, de la MADT), no *online*,
 para no confundir un `nosmt` con un fallo. La instalación **rechaza** si hay

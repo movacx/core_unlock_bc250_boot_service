@@ -65,6 +65,38 @@ MASK_STOCK = 0x77         # 6 cores as shipped
 MASK_UNLOCKED = 0xFF      # all 8 cores
 THREADS_UNLOCKED = 16     # 8 cores x 2 threads, what a successful unlock yields
 
+# Some boards leave the factory with a different 6-core harvest: still three
+# cores on each four-core CCX, just not cores 3 and 7 (0xB7 turns off 3 and 6,
+# 0x7E turns off 0 and 7). One owner reported a 0xB7 board running stable with
+# all 8 cores after the same 0x98 write. --accept-mask names that one exact
+# mask; the tool still refuses any other. --force-mask (any mask) stays for
+# compatibility but is the blunt option.
+CCX0_BITS = 0x0F
+CCX1_BITS = 0xF0
+
+
+def is_six_core_harvest(mask_byte: int) -> bool:
+    """Three enabled cores on each CCX, like the stock 0x77."""
+    low = mask_byte & 0xFF
+    return bin(low & CCX0_BITS).count("1") == 3 and bin(low & CCX1_BITS).count("1") == 3
+
+
+def parse_accept_mask(text: str) -> int:
+    """argparse type for --accept-mask: a 6-core harvest other than 0x77."""
+    try:
+        value = int(str(text).strip(), 0)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r} (use e.g. 0xB7)") from error
+    if not 0 <= value <= 0xFF:
+        raise argparse.ArgumentTypeError(f"0x{value:X} is not a single byte")
+    if value == MASK_STOCK:
+        raise argparse.ArgumentTypeError("0x77 is always accepted; drop --accept-mask")
+    if not is_six_core_harvest(value):
+        raise argparse.ArgumentTypeError(
+            f"0x{value:02X} is not a 6-core harvest (three cores on each CCX); refusing"
+        )
+    return value
+
 # --------------------------------------------------------------------------- #
 # Installed layout. Everything lives under /etc and /var so the tool works on
 # immutable distributions (SteamOS, Bazzite) whose /usr is read-only.
@@ -107,7 +139,7 @@ CMDLINE_DISABLE = "bc250.core_unlock=0"
 MAX_ATTEMPTS = 2
 
 PROJECT_URL = "https://github.com/rw-r-r-0644/bc250-core-unlock"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 
 # =========================================================================== #
@@ -199,6 +231,7 @@ def decide_action(
     boot_id: str,
     *,
     force: bool = False,
+    accept_mask: int | None = None,
     max_attempts: int = MAX_ATTEMPTS,
 ) -> tuple[str, State, str]:
     """Decide what to do this boot from the mask, the thread count and history.
@@ -237,13 +270,21 @@ def decide_action(
 
     # 3. Unexpected mask (not 0x77, not 0xFF). Upstream refuses this by default
     #    because it usually marks a real factory harvest of defective cores.
-    if low not in (MASK_STOCK, MASK_UNLOCKED) and not force:
+    #    --accept-mask lets through the one mask the owner named, nothing else.
+    accepted = accept_mask is not None and low == (accept_mask & 0xFF)
+    if low not in (MASK_STOCK, MASK_UNLOCKED) and not force and not accepted:
         nxt.status = "refused"
-        nxt.note = (
-            f"Non-standard core mask 0x{low:02X}; refusing. This usually means "
-            "the factory disabled specific defective cores. Use --force-mask "
-            "only if you accept the risk."
-        )
+        if accept_mask is not None:
+            nxt.note = (
+                f"Core mask 0x{low:02X} is not the 0x{accept_mask & 0xFF:02X} this "
+                "service was set to accept; refusing. Nothing was written."
+            )
+        else:
+            nxt.note = (
+                f"Non-standard core mask 0x{low:02X}; refusing. This usually means "
+                "the factory disabled specific defective cores. Use --accept-mask "
+                f"0x{low:02X} only if you accept the risk."
+            )
         return ACT_REFUSE, nxt, nxt.note
 
     # 4. Mask is already 0xFF but the cores are not enumerated yet (<16 threads).
@@ -255,7 +296,8 @@ def decide_action(
         nxt.note = "Mask is 0xFF but cores not enumerated; rebooting to pick them up."
         return ACT_WAIT_REBOOT, nxt, nxt.note
 
-    # 5. Fresh cold boot: mask 0x77 (or forced non-standard). Write and reboot.
+    # 5. Fresh cold boot: mask 0x77 (or an accepted / forced non-standard one).
+    #    Write and reboot.
     nxt.attempts = state.attempts + 1
     nxt.status = "pending-reboot"
     nxt.last_attempt_boot_id = boot_id
@@ -648,9 +690,13 @@ def boot_python() -> str:
     return sys.executable or str(preferred)
 
 
-def _apply_cmd(force_mask: bool) -> str:
-    return (f"{boot_python()} -I {INSTALL_BIN} apply --boot"
-            + (" --force-mask" if force_mask else ""))
+def _apply_cmd(force_mask: bool, accept_mask: int | None = None) -> str:
+    command = f"{boot_python()} -I {INSTALL_BIN} apply --boot"
+    if accept_mask is not None:
+        command += f" --accept-mask 0x{accept_mask & 0xFF:02X}"
+    elif force_mask:
+        command += " --force-mask"
+    return command
 
 
 def service_ran_this_boot(state: "State", current_boot: str) -> bool:
@@ -659,9 +705,9 @@ def service_ran_this_boot(state: "State", current_boot: str) -> bool:
     return current_boot in (state.last_run_boot_id, state.installed_boot_id)
 
 
-def systemd_unit_text(force_mask: bool = False) -> str:
+def systemd_unit_text(force_mask: bool = False, accept_mask: int | None = None) -> str:
     governors = " ".join(GOVERNOR_UNITS)
-    exec_start = _apply_cmd(force_mask)
+    exec_start = _apply_cmd(force_mask, accept_mask)
     return f"""\
 # Installed by bc250-core-unlock. Re-applies the volatile CPU core unlock on
 # every cold boot, with an anti-reboot-loop guard. Remove with:
@@ -694,8 +740,8 @@ WantedBy=sysinit.target
 """
 
 
-def openrc_unit_text(force_mask: bool = False) -> str:
-    exec_start = _apply_cmd(force_mask)
+def openrc_unit_text(force_mask: bool = False, accept_mask: int | None = None) -> str:
+    exec_start = _apply_cmd(force_mask, accept_mask)
     return f"""\
 #!/sbin/openrc-run
 # Installed by bc250-core-unlock. Re-applies the volatile CPU core unlock on
@@ -757,9 +803,11 @@ def cmd_status(args: argparse.Namespace) -> int:
             print(f"  live mask              : not read -- {error}")
             return 1
         low = mask & 0xFF
-        meaning = {MASK_STOCK: "factory, 6 cores", MASK_UNLOCKED: "all 8 cores"}.get(
-            low, "NON-STANDARD: the unlock refuses this unless --force-mask"
-        )
+        if is_six_core_harvest(low) and low != MASK_STOCK:
+            fallback = f"NON-STANDARD 6-core harvest: unlocked only with --accept-mask 0x{low:02X}"
+        else:
+            fallback = "NON-STANDARD: the unlock refuses this mask"
+        meaning = {MASK_STOCK: "factory, 6 cores", MASK_UNLOCKED: "all 8 cores"}.get(low, fallback)
         print(f"  live mask              : 0x{low:02X} ({meaning}; full 0x{mask:08X})")
     else:
         print("  live mask              : not read (pass --read-mask to poke the SMN)")
@@ -818,7 +866,8 @@ def cmd_apply(args: argparse.Namespace) -> int:
     with SmnDevice() as dev:
         mask = dev.read_mask() & 0xFF
         action, nxt, message = decide_action(
-            mask, present, state, bid, force=args.force_mask
+            mask, present, state, bid, force=args.force_mask,
+            accept_mask=getattr(args, "accept_mask", None),
         )
         print(f"mask=0x{mask:02X} threads_present={present} attempts={state.attempts} -> {action}")
         print(message)
@@ -871,6 +920,27 @@ def cmd_apply(args: argparse.Namespace) -> int:
     return 0
 
 
+def accept_mask_mismatch(accept_mask: int) -> str:
+    """Why a service set to accept ``accept_mask`` must not be installed here.
+
+    Empty when the live mask is the one named, the stock 0x77 or already 0xFF
+    (unlocked earlier this power cycle). Installing on any other board would
+    only refuse at the next boot, so it is stopped now. One shared read of the
+    SMN window under its lock; nothing is sent to the SMU.
+    """
+    if not is_bc250():
+        return ""
+    try:
+        with SmnDevice(exclusive_run=False) as dev:
+            low = dev.read_mask() & 0xFF
+    except SmuBusy as error:
+        return f"Could not read the core mask to confirm 0x{accept_mask:02X}: {error}"
+    if low in (accept_mask & 0xFF, MASK_STOCK, MASK_UNLOCKED):
+        return ""
+    return (f"Refusing: this board's core mask is 0x{low:02X}, not the 0x{accept_mask:02X} "
+            "you asked to accept. Nothing was installed.")
+
+
 def cmd_install(args: argparse.Namespace) -> int:
     require_root()
     if not is_bc250() and not args.not_bc250:
@@ -883,6 +953,11 @@ def cmd_install(args: argparse.Namespace) -> int:
             "boot guard reads as a failure and would give up after two reboots.\n"
             f"Remove {limiter.split('=')[0]}= from the kernel command line first."
         )
+    accept_mask = getattr(args, "accept_mask", None)
+    if accept_mask is not None:
+        problem = accept_mask_mismatch(accept_mask)
+        if problem:
+            sys.exit(problem)
 
     # Copy this very file to the root-owned install location.
     INSTALL_BIN_DIR.mkdir(parents=True, exist_ok=True)
@@ -905,12 +980,12 @@ def cmd_install(args: argparse.Namespace) -> int:
     import subprocess
 
     if using_openrc():
-        OPENRC_UNIT.write_text(openrc_unit_text(args.force_mask), encoding="utf-8")
+        OPENRC_UNIT.write_text(openrc_unit_text(args.force_mask, accept_mask), encoding="utf-8")
         os.chmod(OPENRC_UNIT, 0o755)
         enable = ["rc-update", "add", OPENRC_NAME, "default"]
         unit_shown = OPENRC_UNIT
     else:
-        SYSTEMD_UNIT.write_text(systemd_unit_text(args.force_mask), encoding="utf-8")
+        SYSTEMD_UNIT.write_text(systemd_unit_text(args.force_mask, accept_mask), encoding="utf-8")
         os.chmod(SYSTEMD_UNIT, 0o644)
         subprocess.run(["/usr/bin/systemctl", "daemon-reload"], check=False, timeout=20)
         enable = ["/usr/bin/systemctl", "enable", UNIT_NAME]
@@ -991,8 +1066,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     i = sub.add_parser("install", help="install the boot service that re-applies the unlock")
     i.add_argument("--not-bc250", action="store_true", help="install even if a BC-250 is not detected")
-    i.add_argument("--force-mask", action="store_true",
-                   help="proceed on a non-standard core mask (baked into the boot unit too)")
+    i_mask = i.add_mutually_exclusive_group()
+    i_mask.add_argument("--accept-mask", type=parse_accept_mask, default=None, metavar="0xNN",
+                        help="also unlock a board whose factory mask is exactly this 6-core harvest "
+                             "(e.g. 0xB7); baked into the boot unit")
+    i_mask.add_argument("--force-mask", action="store_true",
+                        help="proceed on ANY non-standard core mask (blunt; prefer --accept-mask)")
     i.add_argument("--apply-now", action="store_true", help="also perform the guarded unlock immediately")
     i.add_argument("--ignore-governor", action="store_true",
                    help="with --apply-now, write even while a governor runs (unsafe; not recommended)")
@@ -1000,7 +1079,11 @@ def build_parser() -> argparse.ArgumentParser:
     i.set_defaults(func=cmd_install)
 
     a = sub.add_parser("apply", help="guarded write-and-reboot (what the boot service runs)")
-    a.add_argument("--force-mask", action="store_true", help="proceed on a non-standard core mask")
+    a_mask = a.add_mutually_exclusive_group()
+    a_mask.add_argument("--accept-mask", type=parse_accept_mask, default=None, metavar="0xNN",
+                        help="also unlock when the mask is exactly this 6-core harvest (e.g. 0xB7)")
+    a_mask.add_argument("--force-mask", action="store_true",
+                        help="proceed on ANY non-standard core mask (blunt; prefer --accept-mask)")
     a.add_argument("--boot", action="store_true",
                    help="unattended boot run: enforce the reboot budget and disable the service on give-up "
                         "(the installed unit passes this; do not use by hand)")
