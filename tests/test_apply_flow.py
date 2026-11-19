@@ -204,6 +204,14 @@ with tempfile.TemporaryDirectory() as tmp:
     w = World(0xB7, 12)
     rc = run(w, d, boot=True, force_mask=True)
     check("--force-mask: writes and reboots", rc == 0 and w.writes == 1 and w.reboots == 1)
+    w = World(0xB7, 12)
+    rc = run(w, d, boot=True, accept_mask=0xB7)
+    check("--accept-mask 0xB7 on a 0xB7 board: writes and reboots",
+          rc == 0 and w.writes == 1 and w.reboots == 1 and w.mask == 0xFF)
+    w = World(0x7E, 12)
+    rc = run(w, d, boot=True, accept_mask=0xB7)
+    check("--accept-mask 0xB7 on a 0x7E board: refused, no write, service disabled",
+          rc == 1 and w.writes == 0 and w.reboots == 0 and w.disabled == 1)
 
     print("state file cannot be saved: nothing is written to the SMU")
     d = base / "i"; d.mkdir()
@@ -281,6 +289,33 @@ check("the unit runs the system interpreter, never the /var/lib file itself",
       exec_line.split("=", 1)[1].split()[0].endswith("python3")
       and f"-I {m.INSTALL_BIN} apply --boot" in exec_line)
 check("openrc runs it the same way", f"python3 -I {m.INSTALL_BIN} apply --boot" in m.openrc_unit_text())
+check("an accepted mask is baked into the unit",
+      m.systemd_unit_text(accept_mask=0xB7).count("apply --boot --accept-mask 0xB7") == 1
+      and "--force-mask" not in m.systemd_unit_text(accept_mask=0xB7))
+check("and into the openrc script", "apply --boot --accept-mask 0x7E" in m.openrc_unit_text(accept_mask=0x7E))
+check("no mask flag by default", "--accept-mask" not in unit and "--force-mask" not in unit)
+
+print("install with --accept-mask reads the live mask first")
+_saved_device = m.SmnDevice
+for live, accepted, ok in ((0xB7, 0xB7, True), (0x77, 0xB7, True), (0xFF, 0xB7, True), (0x7E, 0xB7, False)):
+    class _Probe:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def read_mask(self, _live=live):
+            return _live
+
+    m.SmnDevice = _Probe
+    problem = m.accept_mask_mismatch(accepted)
+    check(f"live 0x{live:02X}, accepting 0x{accepted:02X} -> {'install' if ok else 'refuse'}",
+          (problem == "") == ok)
+m.SmnDevice = _saved_device
 with tempfile.TemporaryDirectory() as tmp:
     d = Path(tmp)
     run(World(0xFF, 16), d, boot=True)

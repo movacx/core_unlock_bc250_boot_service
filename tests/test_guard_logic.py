@@ -9,7 +9,9 @@ Run:  python3 -I tests/test_guard_logic.py
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import sys
 from dataclasses import asdict
 from importlib.machinery import SourceFileLoader
@@ -91,6 +93,53 @@ check("0xB7 with force -> write-and-reboot", act == m.ACT_WRITE)
 # Forced path still respects the loop budget.
 act, _, _ = m.decide_action(0xB7, 12, S(attempts=m.MAX_ATTEMPTS), BID, force=True)
 check("0xB7 forced but at budget -> give-up", act == m.ACT_GIVE_UP)
+
+print("decide_action: --accept-mask names one exact harvest")
+act, nxt, _ = m.decide_action(0xB7, 12, S(), BID, accept_mask=0xB7)
+check("0xB7 accepted as 0xB7 -> write-and-reboot", act == m.ACT_WRITE)
+check("  counts the attempt", nxt.attempts == 1)
+act, nxt, _ = m.decide_action(0x7E, 12, S(), BID, accept_mask=0xB7)
+check("0x7E while accepting 0xB7 -> refuse-mask", act == m.ACT_REFUSE)
+check("  refusal names both masks", "0x7E" in nxt.note and "0xB7" in nxt.note)
+act, _, _ = m.decide_action(0x77, 12, S(), BID, accept_mask=0xB7)
+check("stock 0x77 still unlocks while accepting 0xB7", act == m.ACT_WRITE)
+act, _, _ = m.decide_action(0xFF, 16, S(), BID, accept_mask=0xB7)
+check("0xFF + 16 threads while accepting 0xB7 -> already-unlocked", act == m.ACT_UNLOCKED)
+act, _, _ = m.decide_action(0xB7, 12, S(attempts=m.MAX_ATTEMPTS), BID, accept_mask=0xB7)
+check("accepted mask at budget -> give-up", act == m.ACT_GIVE_UP)
+act, _, _ = m.decide_action(0x000100B7, 12, S(), BID, accept_mask=0xB7)
+check("high bits ignored for the accepted mask", act == m.ACT_WRITE)
+
+print("--accept-mask parsing: only 6-core harvests other than 0x77")
+check("0xB7 is a 6-core harvest", m.is_six_core_harvest(0xB7))
+check("0x7E is a 6-core harvest", m.is_six_core_harvest(0x7E))
+check("0x77 is a 6-core harvest", m.is_six_core_harvest(0x77))
+check("0x3F is not (4 + 2)", not m.is_six_core_harvest(0x3F))
+check("0xFF is not", not m.is_six_core_harvest(0xFF))
+check("parse '0xB7' -> 0xB7", m.parse_accept_mask("0xB7") == 0xB7)
+check("parse '0xb7' -> 0xB7", m.parse_accept_mask("0xb7") == 0xB7)
+check("parse '0x7E' -> 0x7E", m.parse_accept_mask("0x7E") == 0x7E)
+for bad in ("0x77", "0xFF", "0x3F", "0x1B7", "b7", "", "-1", "0x00"):
+    try:
+        m.parse_accept_mask(bad)
+        check(f"parse {bad!r} refused", False)
+    except m.argparse.ArgumentTypeError:
+        check(f"parse {bad!r} refused", True)
+
+print("CLI: --accept-mask and --force-mask exclude each other")
+p = m.build_parser()
+ns = p.parse_args(["apply", "--accept-mask", "0xB7"])
+check("apply --accept-mask 0xB7 parses to 0xB7", ns.accept_mask == 0xB7 and not ns.force_mask)
+ns = p.parse_args(["install", "--accept-mask", "0x7E"])
+check("install --accept-mask 0x7E parses to 0x7E", ns.accept_mask == 0x7E)
+ns = p.parse_args(["apply"])
+check("apply without it -> None", ns.accept_mask is None)
+with contextlib.redirect_stderr(io.StringIO()):
+    try:
+        p.parse_args(["apply", "--accept-mask", "0xB7", "--force-mask"])
+        check("both flags at once refused", False)
+    except SystemExit:
+        check("both flags at once refused", True)
 
 print("present-thread counting (robust to nosmt)")
 check("range '0-15' counts 16", m._count_cpu_range("0-15") == 16)
