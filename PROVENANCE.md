@@ -1,4 +1,4 @@
-# Provenance / Procedencia
+# Provenance
 
 This tool does not invent the unlock. It automates, with a safety guard, the
 primitive discovered and documented by **rw-r-r-0644**.
